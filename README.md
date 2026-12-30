@@ -103,23 +103,53 @@ possible IDOR is reported, and `2` for invalid input or request errors.
 ## Interpret results
 
 - `possible_idor`: the owner received 2xx and the separate test account also
-  received 2xx. Review the finding manually; the tool does not read or retain
-  response bodies, and a 2xx alone is not conclusive proof.
+  received 2xx, with any configured response markers satisfied. Review the
+  finding manually; a 2xx alone is not conclusive proof.
 - `access_denied`: the owner received 2xx and the test account received 401,
-  403, or 404.
+  403, or 404, or its response matched `--denied-text`.
 - `inconclusive`: results did not establish either outcome (for example, the
   owner could not access the object, or the test returned a redirect/server
   error).
 
-Reports contain only case numbers and HTTP status codes; object IDs and tokens
-are not written to the report. Treat reports and target configuration as
+Reports contain only case numbers, HTTP status codes, and marker-match
+booleans; object IDs, tokens, marker strings, and response bodies are never
+written to the report. Treat reports and target configuration as
 security-sensitive nonetheless.
 
 Use `--format sarif --output report.sarif` for a SARIF 2.1.0 report containing
 only possible IDOR candidates and minimal status-code evidence. The default
 JSON report also includes denied and inconclusive cases.
 
+## Reduce false positives with response markers
+
+Some APIs return HTTP 200 for both successful reads and authorization errors.
+Add literal markers to distinguish those responses:
+
+```sh
+python -m wazuu audit \
+  --url-template 'https://api.example.test/v1/items/{id}' \
+  --allow-origin 'https://api.example.test' \
+  --cases cases.json \
+  --success-text '"itemId"' \
+  --denied-text 'access denied' \
+  --i-have-authorization
+```
+
+When either marker is configured, Wazuu inspects at most 64 KiB of textual
+response content in memory. It never writes or reports response bodies or the
+marker strings. If a marker cannot be confirmed because the response is
+unsupported or truncated, the result is `inconclusive` rather than a guess.
+Matching is literal and case-insensitive; regular expressions are
+intentionally not evaluated.
+
 Only test systems and accounts for which you have explicit permission.
+
+The result model takes inspiration from [AuthMatrix](https://github.com/SecurityInnovation/AuthMatrix),
+[Autorize](https://github.com/Quitten/Autorize), and
+[AuthMatrix-Reloaded](https://github.com/JoyGhoshs/AuthMatrix-Reloaded),
+particularly their multi-identity comparisons, configurable response-based
+checks, and explicit uncertain verdicts. Wazuu keeps requests explicitly
+enumerated and read-only.
 
 ## Run tests
 

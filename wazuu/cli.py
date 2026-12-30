@@ -22,6 +22,8 @@ def _parser() -> argparse.ArgumentParser:
     audit.add_argument("--test-token-env", help="Variable d’environnement par défaut du jeton de test; surchargeable par cas.")
     audit.add_argument("--auth-header", default="Authorization", help="En-tête d’authentification (Authorization, Cookie ou X-*).")
     audit.add_argument("--auth-prefix", default="Bearer", help="Préfixe devant le jeton; chaîne vide pour une clé brute.")
+    audit.add_argument("--success-text", help="Texte littéral attendu dans les réponses autorisées (lecture bornée à 64 KiB).")
+    audit.add_argument("--denied-text", help="Texte littéral de refus; détecte aussi les refus renvoyés avec HTTP 2xx.")
     audit.add_argument("--delay", type=float, default=1.0, help="Pause en secondes (0 à 60), par défaut 1.")
     audit.add_argument("--format", choices=("json", "sarif"), default="json", help="Format du rapport (SARIF 2.1.0 ou JSON).")
     audit.add_argument("--output", type=Path, help="Fichier de rapport; stdout par défaut.")
@@ -47,6 +49,10 @@ def _to_sarif(report: dict) -> dict:
                 "case": result["case"],
                 "ownerStatus": result["owner_status"],
                 "testStatus": result["test_status"],
+                "ownerSuccessTextMatched": result.get("owner_success_text_matched"),
+                "ownerDeniedTextMatched": result.get("owner_denied_text_matched"),
+                "testSuccessTextMatched": result.get("test_success_text_matched"),
+                "testDeniedTextMatched": result.get("test_denied_text_matched"),
             },
         }
         for result in report["results"]
@@ -102,6 +108,8 @@ def main(argv: list[str] | None = None) -> int:
                 delay_seconds=args.delay,
                 auth_header=args.auth_header,
                 auth_prefix=args.auth_prefix,
+                success_text=args.success_text,
+                denied_text=args.denied_text,
             )
         else:
             report = run_audit(
@@ -112,6 +120,8 @@ def main(argv: list[str] | None = None) -> int:
                 delay_seconds=args.delay,
                 auth_header=args.auth_header,
                 auth_prefix=args.auth_prefix,
+                success_text=args.success_text,
+                denied_text=args.denied_text,
             )
         output_report = _to_sarif(report) if args.format == "sarif" else report
         serialized = json.dumps(output_report, indent=2, ensure_ascii=False) + "\n"

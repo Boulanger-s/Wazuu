@@ -10,7 +10,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from wazuu.cli import _to_sarif, main
-from wazuu.scanner import AuditCase, AuditError, create_plan, load_cases, run_audit
+from wazuu.scanner import (
+    AuditCase,
+    AuditError,
+    HttpResponse,
+    create_plan,
+    load_cases,
+    run_audit,
+)
 
 
 class LoadCasesTests(unittest.TestCase):
@@ -36,7 +43,10 @@ class LoadCasesTests(unittest.TestCase):
 
 
 class AuditTests(unittest.TestCase):
-    @patch("wazuu.scanner._request_status", side_effect=[200, 200])
+    @patch(
+        "wazuu.scanner._request_status",
+        side_effect=[HttpResponse(200), HttpResponse(200)],
+    )
     def test_reports_possible_idor_without_recording_object_id(self, request):
         with patch.dict(os.environ, {"TEST_TOKEN": "test", "OWNER_TOKEN": "owner"}):
             report = run_audit(
@@ -50,6 +60,59 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(report["results"][0]["outcome"], "possible_idor")
         self.assertNotIn("private-item-7", json.dumps(report))
         request.assert_called()
+
+    @patch(
+        "wazuu.scanner._request_status",
+        side_effect=[
+            HttpResponse(200, '{"itemId": 1}'),
+            HttpResponse(200, '{"itemId": 1}'),
+        ],
+    )
+    def test_success_marker_confirms_matching_owner_and_test_responses(self, request):
+        with patch.dict(os.environ, {"TEST_TOKEN": "test", "OWNER_TOKEN": "owner"}):
+            report = run_audit(
+                "https://api.example.test/items/{id}",
+                "https://api.example.test",
+                [AuditCase("known-id", "OWNER_TOKEN")],
+                "TEST_TOKEN",
+                delay_seconds=0,
+                success_text='"itemId"',
+            )
+        result = report["results"][0]
+        self.assertEqual(result["outcome"], "possible_idor")
+        self.assertTrue(result["owner_success_text_matched"])
+        self.assertTrue(result["test_success_text_matched"])
+        self.assertNotIn("itemId", json.dumps(report))
+        request.assert_called()
+
+    @patch(
+        "wazuu.scanner._request_status",
+        side_effect=[
+            HttpResponse(200, "authorized object"),
+            HttpResponse(200, "generic response"),
+            HttpResponse(200, "authorized object"),
+            HttpResponse(200, "truncated response", True),
+        ],
+    )
+    def test_missing_or_truncated_success_marker_is_inconclusive(self, request):
+        with patch.dict(os.environ, {"TEST_TOKEN": "test", "OWNER_TOKEN": "owner"}):
+            report = run_audit(
+                "https://api.example.test/items/{id}",
+                "https://api.example.test",
+                [
+                    AuditCase("case-one", "OWNER_TOKEN"),
+                    AuditCase("case-two", "OWNER_TOKEN"),
+                ],
+                "TEST_TOKEN",
+                delay_seconds=0,
+                success_text="authorized object",
+            )
+        self.assertEqual(
+            [result["outcome"] for result in report["results"]],
+            ["inconclusive", "inconclusive"],
+        )
+        self.assertIsNone(report["results"][1]["test_success_text_matched"])
+        self.assertEqual(request.call_count, 4)
 
     def test_dry_run_lists_scope_without_reading_credentials_or_sending_requests(self):
         plan = create_plan(
@@ -160,7 +223,7 @@ class AuditTests(unittest.TestCase):
                 )
         self.assertNotIn("private", str(error.exception))
 
-    @patch("wazuu.scanner._request_status", return_value=404)
+    @patch("wazuu.scanner._request_status", return_value=HttpResponse(404))
     def test_does_not_probe_test_account_when_owner_cannot_access_object(self, request):
         with patch.dict(os.environ, {"TEST_TOKEN": "test", "OWNER_TOKEN": "owner"}):
             report = run_audit(
@@ -174,13 +237,36 @@ class AuditTests(unittest.TestCase):
         self.assertIsNone(report["results"][0]["test_status"])
         request.assert_called_once()
 
+    @patch(
+        "wazuu.scanner._request_status",
+        return_value=HttpResponse(200, "access denied"),
+    )
+    def test_owner_denial_marker_prevents_cross_account_probe(self, request):
+        with patch.dict(os.environ, {"TEST_TOKEN": "test", "OWNER_TOKEN": "owner"}):
+            report = run_audit(
+                "https://api.example.test/items/{id}",
+                "https://api.example.test",
+                [AuditCase("known-id", "OWNER_TOKEN")],
+                "TEST_TOKEN",
+                delay_seconds=0,
+                denied_text="access denied",
+            )
+        self.assertEqual(report["results"][0]["outcome"], "inconclusive")
+        self.assertIsNone(report["results"][0]["test_status"])
+        request.assert_called_once()
+
     def test_scans_local_read_only_endpoint_with_separate_bearer_tokens(self):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
-                self.send_response(200 if self.headers.get("X-API-Key") in {
-                    "test", "owner"
-                } else 403)
+                object_id = self.path.rsplit("/", 1)[-1]
+                body = b"access denied" if (
+                    self.headers.get("X-API-Key") == "test" and object_id == "denied"
+                ) else b"record response"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
+                self.wfile.write(body)
 
             def log_message(self, format, *args):
                 pass
@@ -200,16 +286,21 @@ class AuditTests(unittest.TestCase):
             report = run_audit(
                 f"http://127.0.0.1:{server.server_port}/items/{{id}}",
                 f"http://127.0.0.1:{server.server_port}",
-                [AuditCase("fixture-id", "OWNER_TOKEN", "TEST_B_TOKEN")],
+                [
+                    AuditCase("candidate", "OWNER_TOKEN", "TEST_B_TOKEN"),
+                    AuditCase("denied", "OWNER_TOKEN", "TEST_B_TOKEN"),
+                ],
                 "TEST_TOKEN",
                 delay_seconds=0,
                 auth_header="X-API-Key",
                 auth_prefix="",
+                denied_text="ACCESS DENIED",
             )
 
         self.assertEqual(report["summary"]["possible_idor"], 1)
-        self.assertEqual(report["results"][0]["owner_status"], 200)
-        self.assertEqual(report["results"][0]["test_status"], 200)
+        self.assertEqual(report["summary"]["access_denied"], 1)
+        self.assertTrue(report["results"][1]["test_denied_text_matched"])
+        self.assertNotIn("record response", json.dumps(report))
 
 
 if __name__ == "__main__":
