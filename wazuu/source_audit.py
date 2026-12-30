@@ -18,8 +18,13 @@ RESOURCE_PATTERN = re.compile(
     r"\s*\.\s*(?:find\w*|count|aggregate|update\w*|delete\w*|create\w*)\s*\(",
     re.IGNORECASE,
 )
+SERVICE_RESOURCE_PATTERN = re.compile(
+    r"\b(?:this\.)?([A-Za-z_$][\w$]*?)(?:Service|Repository|Repo|Model)"
+    r"\s*\.\s*(?:get|find|load|read|download|fetch|list|update|delete)\w*\s*\(",
+    re.IGNORECASE,
+)
 QUERY_PATTERN = re.compile(
-    r"\.(?:find\w*|count|aggregate|update\w*|delete\w*|create\w*)\s*\(",
+    r"\.(?:find\w*|count|aggregate|update\w*|delete\w*|create\w*|list\w*)\s*\(",
     re.IGNORECASE,
 )
 SCOPE_KEY_PATTERN = re.compile(
@@ -56,6 +61,7 @@ class SourceHandler:
     path_params: tuple[str, ...]
     resources: tuple[str, ...]
     guards: tuple[str, ...]
+    suppression_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +75,16 @@ class SourceFinding:
     resource: str
     guarded_siblings: tuple[str, ...]
     message: str
+
+
+@dataclass(frozen=True)
+class SuppressedFinding:
+    file: str
+    line: int
+    method: str
+    route: str
+    resource: str
+    reason: str
 
 
 def _mask_comments_and_strings(source: str) -> str:
@@ -192,12 +208,35 @@ def _route_path(root: Path, file_path: Path) -> str:
     return route.rstrip("/") or "/"
 
 
+def _route_resource_names(route: str) -> tuple[str, ...]:
+    segments = [segment for segment in route.split("/") if segment]
+    candidates = []
+    for index, segment in enumerate(segments):
+        if not segment.startswith(":") or index == 0:
+            continue
+        previous = segments[index - 1]
+        if previous.startswith(":") or previous.lower() == "api":
+            continue
+        parameter_name = segment[1:].lower()
+        resource_name = _normalize_resource(previous)
+        parameter_resource = _normalize_resource(re.sub(r"id$", "", parameter_name))
+        if index == len(segments) - 1 or parameter_resource == resource_name:
+            candidates.append(resource_name)
+    return (candidates[-1],) if candidates and len(candidates[-1]) > 1 else ()
+
+
 def _resource_names(body: str) -> tuple[str, ...]:
-    return tuple(sorted({
+    resources = {
         _normalize_resource(match.group(1))
         for match in RESOURCE_PATTERN.finditer(body)
         if len(_normalize_resource(match.group(1))) > 1
-    }))
+    }
+    resources.update(
+        _normalize_resource(match.group(1))
+        for match in SERVICE_RESOURCE_PATTERN.finditer(body)
+        if len(_normalize_resource(match.group(1))) > 1
+    )
+    return tuple(sorted(resources))
 
 
 def _guard_signals(body: str) -> tuple[str, ...]:
@@ -223,15 +262,31 @@ def _scan_file(root: Path, path: Path) -> list[SourceHandler]:
     masked = _mask_comments_and_strings(source)
     route = _route_path(root, path)
     path_params = tuple(re.findall(r":([^/]+)", route))
+    lines = source.splitlines()
     handlers: list[SourceHandler] = []
     for match in HANDLER_PATTERN.finditer(masked):
         extracted = _handler_body(source, masked, match)
         if extracted is None:
             continue
         body, line = extracted
-        resources = _resource_names(_mask_comments_and_strings(body))
+        resources = tuple(sorted(set(
+            _resource_names(_mask_comments_and_strings(body))
+            + _route_resource_names(route)
+        )))
         if not resources:
             continue
+        previous_line = line - 2
+        while previous_line >= 0 and not lines[previous_line].strip():
+            previous_line -= 1
+        suppression_reason = None
+        if previous_line >= 0:
+            directive = re.fullmatch(
+                r"\s*//\s*wazuu:ignore-next-line\s+--\s*(\S(?:.*\S)?)\s*",
+                lines[previous_line],
+                re.IGNORECASE,
+            )
+            if directive:
+                suppression_reason = directive.group(1)
         handlers.append(SourceHandler(
             file=path.relative_to(root).as_posix(),
             line=line,
@@ -240,6 +295,7 @@ def _scan_file(root: Path, path: Path) -> list[SourceHandler]:
             path_params=path_params,
             resources=resources,
             guards=_guard_signals(_mask_comments_and_strings(body)),
+            suppression_reason=suppression_reason,
         ))
     return handlers
 
@@ -269,6 +325,7 @@ def scan_source(
             groups.setdefault(resource, []).append(handler)
 
     best: dict[tuple[str, int, str], SourceFinding] = {}
+    suppressed: dict[tuple[str, int, str], SuppressedFinding] = {}
     for resource, group in groups.items():
         if len(group) < 2:
             continue
@@ -279,6 +336,17 @@ def scan_source(
         ratio = len(guarded) / group_size
         for handler in group:
             if handler.guards or not handler.path_params:
+                continue
+            if handler.suppression_reason is not None:
+                key = (handler.file, handler.line, resource)
+                suppressed[key] = SuppressedFinding(
+                    file=handler.file,
+                    line=handler.line,
+                    method=handler.method,
+                    route=handler.route,
+                    resource=resource,
+                    reason=handler.suppression_reason,
+                )
                 continue
             score = min(
                 1.0,
@@ -317,7 +385,7 @@ def scan_source(
                 best[key] = finding
 
     findings = sorted(best.values(), key=lambda item: (-item.score, item.file, item.line))
-    return {
+    report = {
         "tool": "Wazuu",
         "version": __version__,
         "mode": "local-source-audit",
@@ -332,5 +400,10 @@ def scan_source(
             for confidence in ("high", "medium", "low")
         },
         "findings": [asdict(finding) for finding in findings],
-        "note": "Heuristic leads only: inspect each handler and its authorization flow manually.",
+        "suppressed_findings": [
+            asdict(item) for item in sorted(suppressed.values(), key=lambda item: (item.file, item.line, item.resource))
+        ],
     }
+    report["summary"]["suppressed"] = len(suppressed)
+    report["note"] = "Heuristic leads only: inspect each handler and its authorization flow manually."
+    return report

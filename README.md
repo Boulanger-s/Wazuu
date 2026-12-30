@@ -60,12 +60,14 @@ export WAZUU_TEST_B_TOKEN='token-for-a-separate-test-account-b'
 ## Run an audit
 
 The endpoint must be a read-only `GET` route with exactly one `{id}` marker.
-The origin must match exactly, including scheme and port:
+The marker can identify a path segment or an existing query parameter
+(e.g. a user/account ID or a file/download ID). The origin must match exactly,
+including scheme and port:
 
 ```sh
 python -m wazuu audit \
-  --url-template 'https://api.example.test/v1/items/{id}' \
-  --allow-origin 'https://api.example.test' \
+  --url-template 'https://app.example.test/account?userId={id}' \
+  --allow-origin 'https://app.example.test' \
   --cases cases.json \
   --test-token-env WAZUU_TEST_TOKEN \
   --delay 1 \
@@ -104,8 +106,9 @@ possible IDOR is reported, and `2` for invalid input or request errors.
 
 Wazuu peut aussi analyser localement les handlers `route.ts` du Next.js App
 Router, sans identifiant ni trafic réseau. Il cherche les écarts entre handlers
-qui touchent le même modèle Prisma (`db`/`prisma`) et compare les signaux
-d’autorisation visibles dans leurs requêtes ou appels de garde :
+qui touchent le même modèle Prisma, service ou ressource nommée dans la route
+(profils utilisateurs, comptes, fichiers, téléchargements), puis compare les
+signaux d’autorisation visibles dans leurs requêtes ou appels de garde :
 
 ```sh
 wazuu source-audit ./src \
@@ -115,10 +118,24 @@ wazuu source-audit ./src \
   --output source-audit.sarif
 ```
 
+Un finding confirmé comme faux positif peut être supprimé directement au-dessus
+du handler avec une justification obligatoire :
+
+```ts
+// wazuu:ignore-next-line -- Cette lecture est publique par conception.
+export async function GET() {
+  // ...
+}
+```
+
+Les éléments supprimés restent listés dans `suppressed_findings` avec leur
+raison; ils ne sont pas inclus parmi les findings SARIF actifs.
+
 Le scanner ignore `node_modules`, les répertoires de build et les tests. Il
 reconnaît les handlers Next.js exportés `GET`, `HEAD`, `POST`, `PUT`, `PATCH`
 et `DELETE`, les paramètres de route entre crochets, les appels de requête
-Prisma courants et quelques noms explicites de vérification d’accès. Les
+Prisma courants, les méthodes de services courantes et quelques noms explicites
+de vérification d’accès. Les
 résultats sont des pistes heuristiques, jamais une preuve : un helper, un
 middleware ou une convention de propriété non reconnu peut produire un faux
 positif ou masquer une lacune. Vérifie chaque finding à la main. Le support

@@ -92,6 +92,80 @@ export const GET = withTeamApi(async (req, { params }) => {
         self.assertEqual(len(report["findings"]), 1)
         self.assertEqual(report["findings"][0]["confidence"], "medium")
 
+    def test_suppression_requires_reason_and_is_recorded_in_report(self):
+        root = self._project({
+            "app/api/items/route.ts": """
+export async function GET() {
+  return db.document.findMany({ where: { teamId: "team" } });
+}
+""",
+            "app/api/items/[id]/route.ts": """
+// wazuu:ignore-next-line -- Public fixture data by product design.
+export async function GET() {
+  return db.document.findUnique({ where: { id: "known" } });
+}
+""",
+        })
+
+        report = scan_source(root)
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(report["summary"]["suppressed"], 1)
+        suppression = report["suppressed_findings"][0]
+        self.assertEqual(suppression["reason"], "Public fixture data by product design.")
+        self.assertEqual(suppression["route"], "/api/items/:id")
+
+    def test_suppression_without_a_reason_does_not_hide_a_finding(self):
+        root = self._project({
+            "app/api/items/route.ts": """
+export async function GET() {
+  return db.document.findMany({ where: { teamId: "team" } });
+}
+""",
+            "app/api/items/[id]/route.ts": """
+// wazuu:ignore-next-line
+export async function GET() {
+  return db.document.findUnique({ where: { id: "known" } });
+}
+""",
+        })
+        report = scan_source(root)
+        self.assertEqual(len(report["findings"]), 1)
+        self.assertEqual(report["suppressed_findings"], [])
+
+    def test_detects_user_and_file_routes_using_domain_services(self):
+        root = self._project({
+            "app/users/route.ts": """
+export async function GET() {
+  return userService.list({ tenantId });
+}
+""",
+            "app/users/[userId]/route.ts": """
+export async function GET() {
+  return userService.getById(userId);
+}
+""",
+            "app/files/route.ts": """
+export async function GET() {
+  return fileService.list({ workspaceId });
+}
+""",
+            "app/files/[fileId]/download/route.ts": """
+export async function GET() {
+  return fileService.download(fileId);
+}
+""",
+        })
+
+        report = scan_source(root)
+
+        self.assertEqual(
+            {(item["resource"], item["route"]) for item in report["findings"]},
+            {
+                ("user", "/users/:userId"),
+                ("file", "/files/:fileId/download"),
+            },
+        )
+
     def test_sarif_includes_precise_source_location(self):
         root = self._project({
             "app/api/items/route.ts": """

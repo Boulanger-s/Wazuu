@@ -80,8 +80,8 @@ def _validate_origin(url_template: str, allowed_origin: str) -> tuple[str, str, 
         raise AuditError(f"Configuration d’URL invalide : {exc}") from exc
     if not target.scheme or not target_hostname or not allowed.scheme or not allowed_hostname:
         raise AuditError("L’URL et l’origine autorisée doivent être absolues.")
-    if target.username or target.password or target.query or target.fragment:
-        raise AuditError("L’URL ne doit pas contenir d’identifiants, de query ou de fragment.")
+    if target.username or target.password or target.fragment:
+        raise AuditError("L’URL ne doit pas contenir d’identifiants ni de fragment.")
     if allowed.username or allowed.password or allowed.path not in ("", "/") or allowed.query or allowed.fragment:
         raise AuditError("L’origine autorisée doit contenir uniquement le schéma et l’hôte.")
     if target.scheme.lower() != allowed.scheme.lower() or target_hostname.lower().rstrip(".") != allowed_hostname.lower().rstrip("."):

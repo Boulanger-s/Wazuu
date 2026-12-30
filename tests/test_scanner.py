@@ -184,6 +184,24 @@ class AuditTests(unittest.TestCase):
                     delay_seconds=0,
                 )
 
+    def test_accepts_same_origin_account_and_file_ids_in_query_strings(self):
+        with patch.dict(os.environ, {"TEST_TOKEN": "test", "OWNER_TOKEN": "owner"}):
+            with patch(
+                "wazuu.scanner._request_status",
+                side_effect=[HttpResponse(200), HttpResponse(403)],
+            ) as request:
+                report = run_audit(
+                    "https://app.example.test/account?userId={id}",
+                    "https://app.example.test",
+                    [AuditCase("user-7", "OWNER_TOKEN")],
+                    "TEST_TOKEN",
+                    delay_seconds=0,
+                    auth_header="Cookie",
+                    auth_prefix="",
+                )
+        self.assertEqual(report["results"][0]["outcome"], "access_denied")
+        self.assertEqual(request.call_args_list[0].args[0], "https://app.example.test/account?userId=user-7")
+
     def test_rejects_malformed_urls_and_port_zero_cleanly(self):
         cases = [AuditCase("known-id", "OWNER_TOKEN", "TEST_TOKEN")]
         with self.assertRaisesRegex(AuditError, "Configuration d’URL invalide"):
