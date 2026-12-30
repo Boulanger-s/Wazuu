@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from .scanner import AuditError, load_cases, run_audit
+from .scanner import AuditError, create_plan, load_cases, run_audit
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -19,11 +19,68 @@ def _parser() -> argparse.ArgumentParser:
     audit.add_argument("--url-template", required=True, help="URL GET contenant exactement un {id}.")
     audit.add_argument("--allow-origin", required=True, help="Origine exacte autorisée, p. ex. https://api.example.test")
     audit.add_argument("--cases", required=True, type=Path, help="Fichier JSON des identifiants et variables de jetons propriétaires.")
-    audit.add_argument("--test-token-env", required=True, help="Variable d’environnement du jeton du compte de test.")
+    audit.add_argument("--test-token-env", help="Variable d’environnement par défaut du jeton de test; surchargeable par cas.")
+    audit.add_argument("--auth-header", default="Authorization", help="En-tête d’authentification (Authorization, Cookie ou X-*).")
+    audit.add_argument("--auth-prefix", default="Bearer", help="Préfixe devant le jeton; chaîne vide pour une clé brute.")
     audit.add_argument("--delay", type=float, default=1.0, help="Pause en secondes (0 à 60), par défaut 1.")
-    audit.add_argument("--output", type=Path, help="Fichier JSON de rapport; stdout par défaut.")
+    audit.add_argument("--format", choices=("json", "sarif"), default="json", help="Format du rapport (SARIF 2.1.0 ou JSON).")
+    audit.add_argument("--output", type=Path, help="Fichier de rapport; stdout par défaut.")
+    audit.add_argument("--dry-run", action="store_true", help="Valider la portée et afficher le plan sans envoyer de requête.")
     audit.add_argument("--i-have-authorization", action="store_true", help="Confirmer l’autorisation de tester cette origine.")
     return parser
+
+
+def _to_sarif(report: dict) -> dict:
+    findings = [
+        {
+            "ruleId": "WAZUU001",
+            "ruleIndex": 0,
+            "level": "warning",
+            "message": {
+                "text": (
+                    f"Possible IDOR candidate in case {result['case']}: "
+                    f"owner returned HTTP {result['owner_status']} and test account "
+                    f"returned HTTP {result['test_status']}."
+                )
+            },
+            "properties": {
+                "case": result["case"],
+                "ownerStatus": result["owner_status"],
+                "testStatus": result["test_status"],
+            },
+        }
+        for result in report["results"]
+        if result["outcome"] == "possible_idor"
+    ]
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "Wazuu",
+                        "version": report["version"],
+                        "rules": [
+                            {
+                                "id": "WAZUU001",
+                                "name": "PossibleIDOR",
+                                "shortDescription": {
+                                    "text": "Possible object-level authorization issue"
+                                },
+                                "defaultConfiguration": {"level": "warning"},
+                            }
+                        ],
+                    }
+                },
+                "results": findings,
+                "properties": {
+                    "origin": report["scope"]["origin"],
+                    "method": report["scope"]["method"],
+                },
+            }
+        ],
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,21 +88,39 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.i_have_authorization:
         parser.error("confirmez l’autorisation avec --i-have-authorization")
+    if args.dry_run and args.format != "json":
+        parser.error("--dry-run ne prend en charge que le format JSON")
 
     try:
         cases = load_cases(args.cases)
-        report = run_audit(
-            url_template=args.url_template,
-            allowed_origin=args.allow_origin,
-            cases=cases,
-            test_token_env=args.test_token_env,
-            delay_seconds=args.delay,
-        )
-        serialized = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+        if args.dry_run:
+            report = create_plan(
+                url_template=args.url_template,
+                allowed_origin=args.allow_origin,
+                cases=cases,
+                test_token_env=args.test_token_env,
+                delay_seconds=args.delay,
+                auth_header=args.auth_header,
+                auth_prefix=args.auth_prefix,
+            )
+        else:
+            report = run_audit(
+                url_template=args.url_template,
+                allowed_origin=args.allow_origin,
+                cases=cases,
+                test_token_env=args.test_token_env,
+                delay_seconds=args.delay,
+                auth_header=args.auth_header,
+                auth_prefix=args.auth_prefix,
+            )
+        output_report = _to_sarif(report) if args.format == "sarif" else report
+        serialized = json.dumps(output_report, indent=2, ensure_ascii=False) + "\n"
         if args.output:
             args.output.write_text(serialized, encoding="utf-8")
         else:
             sys.stdout.write(serialized)
+        if args.dry_run:
+            return 0
         return 1 if report["summary"]["possible_idor"] else 0
     except AuditError as exc:
         print(f"wazuu: {exc}", file=sys.stderr)

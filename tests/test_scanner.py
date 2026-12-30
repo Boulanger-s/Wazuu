@@ -3,19 +3,29 @@ import os
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from wazuu.scanner import AuditCase, AuditError, load_cases, run_audit
+from wazuu.cli import _to_sarif, main
+from wazuu.scanner import AuditCase, AuditError, create_plan, load_cases, run_audit
 
 
 class LoadCasesTests(unittest.TestCase):
     def test_loads_known_ids_and_token_variable_names(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cases.json"
-            path.write_text(json.dumps([{"id": "item-1", "owner_token_env": "OWNER_TOKEN"}]))
-            self.assertEqual(load_cases(path), [AuditCase("item-1", "OWNER_TOKEN")])
+            path.write_text(json.dumps([{
+                "id": "item-1",
+                "owner_token_env": "OWNER_TOKEN",
+                "test_token_env": "TEST_B_TOKEN",
+            }]))
+            self.assertEqual(
+                load_cases(path),
+                [AuditCase("item-1", "OWNER_TOKEN", "TEST_B_TOKEN")],
+            )
 
     def test_rejects_more_than_one_hundred_cases(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -41,6 +51,65 @@ class AuditTests(unittest.TestCase):
         self.assertNotIn("private-item-7", json.dumps(report))
         request.assert_called()
 
+    def test_dry_run_lists_scope_without_reading_credentials_or_sending_requests(self):
+        plan = create_plan(
+            "https://api.example.test/items/{id}",
+            "https://api.example.test",
+            [AuditCase("private-id", "OWNER_TOKEN", "TEST_B_TOKEN")],
+            delay_seconds=0,
+        )
+        self.assertEqual(plan["network_requests_sent"], 0)
+        self.assertEqual(plan["scope"]["maximum_requests"], 2)
+        self.assertEqual(plan["credentials_required"], ["OWNER_TOKEN", "TEST_B_TOKEN"])
+        self.assertNotIn("private-id", json.dumps(plan))
+
+    def test_sarif_contains_only_candidates_and_minimal_status_evidence(self):
+        sarif = _to_sarif({
+            "version": "0.1.0",
+            "scope": {"origin": "https://api.example.test", "method": "GET"},
+            "results": [
+                {
+                    "case": 1,
+                    "outcome": "possible_idor",
+                    "owner_status": 200,
+                    "test_status": 200,
+                },
+                {
+                    "case": 2,
+                    "outcome": "access_denied",
+                    "owner_status": 200,
+                    "test_status": 403,
+                },
+            ],
+        })
+        findings = sarif["runs"][0]["results"]
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["ruleId"], "WAZUU001")
+        self.assertNotIn("object-id", json.dumps(sarif))
+
+    def test_cli_dry_run_never_calls_network_audit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cases_path = Path(directory) / "cases.json"
+            cases_path.write_text(json.dumps([{
+                "id": "known-id",
+                "owner_token_env": "OWNER_TOKEN",
+                "test_token_env": "TEST_TOKEN",
+            }]))
+            output = StringIO()
+            with patch("wazuu.cli.run_audit", side_effect=AssertionError("network called")):
+                with redirect_stdout(output):
+                    status = main([
+                        "audit",
+                        "--url-template", "https://api.example.test/items/{id}",
+                        "--allow-origin", "https://api.example.test",
+                        "--cases", str(cases_path),
+                        "--dry-run",
+                        "--i-have-authorization",
+                    ])
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output.getvalue())["network_requests_sent"], 0)
+
     def test_rejects_target_outside_exact_origin(self):
         with patch.dict(os.environ, {"TEST_TOKEN": "test"}):
             with self.assertRaisesRegex(AuditError, "ne correspond pas"):
@@ -52,6 +121,21 @@ class AuditTests(unittest.TestCase):
                     delay_seconds=0,
                 )
 
+    def test_rejects_malformed_urls_and_port_zero_cleanly(self):
+        cases = [AuditCase("known-id", "OWNER_TOKEN", "TEST_TOKEN")]
+        with self.assertRaisesRegex(AuditError, "Configuration d’URL invalide"):
+            create_plan(
+                "https://[invalid/items/{id}",
+                "https://api.example.test",
+                cases,
+            )
+        with self.assertRaisesRegex(AuditError, "port 0"):
+            create_plan(
+                "https://api.example.test:0/items/{id}",
+                "https://api.example.test:0",
+                cases,
+            )
+
     def test_rejects_same_owner_and_test_token(self):
         with patch.dict(os.environ, {"TEST_TOKEN": "same", "OWNER_TOKEN": "same"}):
             with self.assertRaisesRegex(AuditError, "même jeton"):
@@ -62,6 +146,19 @@ class AuditTests(unittest.TestCase):
                     "TEST_TOKEN",
                     delay_seconds=0,
                 )
+
+    def test_rejects_invalid_token_characters_without_echoing_token(self):
+        secret = "owner\x01private"
+        with patch.dict(os.environ, {"TEST_TOKEN": "test", "OWNER_TOKEN": secret}):
+            with self.assertRaisesRegex(AuditError, "caractères d’en-tête interdits") as error:
+                run_audit(
+                    "https://api.example.test/items/{id}",
+                    "https://api.example.test",
+                    [AuditCase("known-id", "OWNER_TOKEN")],
+                    "TEST_TOKEN",
+                    delay_seconds=0,
+                )
+        self.assertNotIn("private", str(error.exception))
 
     @patch("wazuu.scanner._request_status", return_value=404)
     def test_does_not_probe_test_account_when_owner_cannot_access_object(self, request):
@@ -80,8 +177,8 @@ class AuditTests(unittest.TestCase):
     def test_scans_local_read_only_endpoint_with_separate_bearer_tokens(self):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
-                self.send_response(200 if self.headers.get("Authorization") in {
-                    "Bearer test", "Bearer owner"
+                self.send_response(200 if self.headers.get("X-API-Key") in {
+                    "test", "owner"
                 } else 403)
                 self.end_headers()
 
@@ -95,13 +192,19 @@ class AuditTests(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
 
-        with patch.dict(os.environ, {"TEST_TOKEN": "test", "OWNER_TOKEN": "owner"}):
+        with patch.dict(os.environ, {
+            "TEST_TOKEN": "global-token-is-overridden",
+            "TEST_B_TOKEN": "test",
+            "OWNER_TOKEN": "owner",
+        }):
             report = run_audit(
                 f"http://127.0.0.1:{server.server_port}/items/{{id}}",
                 f"http://127.0.0.1:{server.server_port}",
-                [AuditCase("fixture-id", "OWNER_TOKEN")],
+                [AuditCase("fixture-id", "OWNER_TOKEN", "TEST_B_TOKEN")],
                 "TEST_TOKEN",
                 delay_seconds=0,
+                auth_header="X-API-Key",
+                auth_prefix="",
             )
 
         self.assertEqual(report["summary"]["possible_idor"], 1)

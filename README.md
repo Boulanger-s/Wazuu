@@ -40,17 +40,21 @@ Create `cases.json` with IDs from a system and test accounts you control:
   },
   {
     "id": "object-owned-by-account-b",
-    "owner_token_env": "WAZUU_OWNER_B_TOKEN"
+    "owner_token_env": "WAZUU_OWNER_B_TOKEN",
+    "test_token_env": "WAZUU_TEST_B_TOKEN"
   }
 ]
 ```
 
+`test_token_env` is optional when `--test-token-env` supplies one shared test
+account. Use it to select a different controlled test account for each object.
 Put tokens in environment variables rather than command-line arguments:
 
 ```sh
 export WAZUU_TEST_TOKEN='token-for-a-separate-test-account'
 export WAZUU_OWNER_A_TOKEN='owner-a-token'
 export WAZUU_OWNER_B_TOKEN='owner-b-token'
+export WAZUU_TEST_B_TOKEN='token-for-a-separate-test-account-b'
 ```
 
 ## Run an audit
@@ -67,6 +71,30 @@ python -m wazuu audit \
   --delay 1 \
   --i-have-authorization \
   --output report.json
+```
+
+For an API using a custom key header instead of bearer auth:
+
+```sh
+python -m wazuu audit \
+  --url-template 'https://api.example.test/v1/items/{id}' \
+  --allow-origin 'https://api.example.test' \
+  --cases cases.json \
+  --auth-header X-API-Key \
+  --auth-prefix '' \
+  --i-have-authorization
+```
+
+Preview the exact origin, request budget and required environment variable
+names without reading credentials or sending requests:
+
+```sh
+python -m wazuu audit \
+  --url-template 'https://api.example.test/v1/items/{id}' \
+  --allow-origin 'https://api.example.test' \
+  --cases cases.json \
+  --dry-run \
+  --i-have-authorization
 ```
 
 Exit status is `0` when no candidate was found, `1` when at least one
@@ -86,6 +114,10 @@ possible IDOR is reported, and `2` for invalid input or request errors.
 Reports contain only case numbers and HTTP status codes; object IDs and tokens
 are not written to the report. Treat reports and target configuration as
 security-sensitive nonetheless.
+
+Use `--format sarif --output report.sarif` for a SARIF 2.1.0 report containing
+only possible IDOR candidates and minimal status-code evidence. The default
+JSON report also includes denied and inconclusive cases.
 
 Only test systems and accounts for which you have explicit permission.
 
