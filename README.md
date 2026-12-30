@@ -100,6 +100,30 @@ python -m wazuu audit \
 Exit status is `0` when no candidate was found, `1` when at least one
 possible IDOR is reported, and `2` for invalid input or request errors.
 
+## Audit statique du code source
+
+Wazuu peut aussi analyser localement les handlers `route.ts` du Next.js App
+Router, sans identifiant ni trafic réseau. Il cherche les écarts entre handlers
+qui touchent le même modèle Prisma (`db`/`prisma`) et compare les signaux
+d’autorisation visibles dans leurs requêtes ou appels de garde :
+
+```sh
+wazuu source-audit ./src \
+  --min-confidence medium \
+  --fail-on high \
+  --format sarif \
+  --output source-audit.sarif
+```
+
+Le scanner ignore `node_modules`, les répertoires de build et les tests. Il
+reconnaît les handlers Next.js exportés `GET`, `HEAD`, `POST`, `PUT`, `PATCH`
+et `DELETE`, les paramètres de route entre crochets, les appels de requête
+Prisma courants et quelques noms explicites de vérification d’accès. Les
+résultats sont des pistes heuristiques, jamais une preuve : un helper, un
+middleware ou une convention de propriété non reconnu peut produire un faux
+positif ou masquer une lacune. Vérifie chaque finding à la main. Le support
+NestJS, Express et les autres frameworks n’est pas inclus.
+
 ## Interpret results
 
 - `possible_idor`: the owner received 2xx and the separate test account also
@@ -148,8 +172,11 @@ The result model takes inspiration from [AuthMatrix](https://github.com/Security
 [Autorize](https://github.com/Quitten/Autorize), and
 [AuthMatrix-Reloaded](https://github.com/JoyGhoshs/AuthMatrix-Reloaded),
 particularly their multi-identity comparisons, configurable response-based
-checks, and explicit uncertain verdicts. Wazuu keeps requests explicitly
-enumerated and read-only.
+checks, and explicit uncertain verdicts. The local source-audit mode takes
+inspiration from [idorbite](https://github.com/zuhairhalawa/idorbite)'s
+sibling-handler gap heuristic; it is independently implemented in Python and
+does not embed or execute third-party source. Wazuu keeps network requests
+explicitly enumerated and read-only.
 
 ## Run tests
 

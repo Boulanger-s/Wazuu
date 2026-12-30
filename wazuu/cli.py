@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from .scanner import AuditError, create_plan, load_cases, run_audit
+from .source_audit import CONFIDENCE_RANK, SourceAuditError, scan_source
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -29,7 +30,70 @@ def _parser() -> argparse.ArgumentParser:
     audit.add_argument("--output", type=Path, help="Fichier de rapport; stdout par défaut.")
     audit.add_argument("--dry-run", action="store_true", help="Valider la portée et afficher le plan sans envoyer de requête.")
     audit.add_argument("--i-have-authorization", action="store_true", help="Confirmer l’autorisation de tester cette origine.")
+    source = subparsers.add_parser(
+        "source-audit",
+        help="Repérer localement des écarts de garde entre handlers Next.js voisins.",
+    )
+    source.add_argument("path", nargs="?", type=Path, default=Path("."), help="Dossier local à analyser.")
+    source.add_argument("--min-confidence", choices=("low", "medium", "high"), default="low")
+    source.add_argument("--fail-on", choices=("none", "low", "medium", "high"), default="high")
+    source.add_argument("--format", choices=("json", "sarif"), default="json")
+    source.add_argument("--output", type=Path, help="Fichier de rapport; stdout par défaut.")
     return parser
+
+
+def _source_to_sarif(report: dict) -> dict:
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "Wazuu",
+                        "version": report["version"],
+                        "rules": [
+                            {
+                                "id": "WAZUU002",
+                                "name": "PossibleSourceAuthorizationGap",
+                                "shortDescription": {
+                                    "text": "Possible missing object-level authorization check"
+                                },
+                                "defaultConfiguration": {"level": "warning"},
+                            }
+                        ],
+                    }
+                },
+                "results": [
+                    {
+                        "ruleId": "WAZUU002",
+                        "ruleIndex": 0,
+                        "level": "warning",
+                        "message": {"text": finding["message"]},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": finding["file"]},
+                                    "region": {"startLine": finding["line"]},
+                                }
+                            }
+                        ],
+                        "properties": {
+                            "confidence": finding["confidence"],
+                            "score": finding["score"],
+                            "resource": finding["resource"],
+                            "guardedSiblings": finding["guarded_siblings"],
+                        },
+                    }
+                    for finding in report["findings"]
+                ],
+                "properties": {
+                    "frameworks": report["scope"]["frameworks"],
+                    "networkRequestsSent": 0,
+                },
+            }
+        ],
+    }
 
 
 def _to_sarif(report: dict) -> dict:
@@ -92,6 +156,29 @@ def _to_sarif(report: dict) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.command == "source-audit":
+        try:
+            report = scan_source(args.path, args.min_confidence)
+            output_report = _source_to_sarif(report) if args.format == "sarif" else report
+            serialized = json.dumps(output_report, indent=2, ensure_ascii=True) + "\n"
+            if args.output:
+                args.output.write_text(serialized, encoding="utf-8")
+            else:
+                sys.stdout.write(serialized)
+            if args.fail_on == "none":
+                return 0
+            threshold = CONFIDENCE_RANK[args.fail_on]
+            return int(any(
+                CONFIDENCE_RANK[finding["confidence"]] >= threshold
+                for finding in report["findings"]
+            ))
+        except SourceAuditError as exc:
+            print(f"wazuu: {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f"wazuu: impossible d’écrire le rapport : {exc}", file=sys.stderr)
+            return 2
+
     if not args.i_have_authorization:
         parser.error("confirmez l’autorisation avec --i-have-authorization")
     if args.dry_run and args.format != "json":
