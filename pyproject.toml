@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wazuu"
-version = "0.2.0"
+version = "0.3.0"
 description = "A scoped command-line auditor for object-level authorization"
 readme = "README.md"
 requires-python = ">=3.10"
